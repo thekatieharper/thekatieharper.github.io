@@ -16,6 +16,7 @@ import os
 import requests
 import markdown2
 import re
+from html import escape
 
 # Site files live in the repo root, one level above this script.
 SITE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -196,34 +197,89 @@ def fetch_page_content(page_id):
     
     return ''.join(content_parts)
 
+# Search and social metadata for existing posts, independent of visible Notion copy.
+SEO_METADATA = {
+    "cadence": ("Setting an Operational Cadence for Startups | Katie Harper", "How to build a startup operating rhythm that aligns goals, sprints, teams, and company milestones for better coordination and predictability."),
+    "guide": ("Why You Should Write a User Guide at Work | Katie Harper", "How a personal user guide helps colleagues understand your working style, preferences, and expectations, with a practical template."),
+    "eoy": ("The End-of-Year Checklist for Businesses | Katie Harper", "A checklist for founders and managers to review company goals, culture, finances, team performance, and how they spend their time."),
+    "appreciation": ("Employee Appreciation Done Well | Katie Harper", "Five ways to show thoughtful employee recognition, adapted from love languages, with examples for remote startup teams."),
+    "culture": ("Creating Company Culture in a Startup | Katie Harper", "How early-stage founders can define company values, build them into everyday practices, and reinforce them through hiring and team rituals."),
+    "delegation": ("Avoiding Delegation Downfalls | Katie Harper", "Common delegation mistakes: waiting too long, handing off the wrong work, and dictating the process instead of the outcome."),
+    "offers": ("Evaluating Startup Job Offers | Katie Harper", "A framework for evaluating startup job offers, from the market and founding team to salary, equity, title, timing, and risk."),
+    "rebranding": ("Rebranding Oneself | Katie Harper", "Katie Harper revisits a list of personal traits from 2017 and reflects on what stays constant as her work and life change."),
+    "dinner-parties": ("Life Needs More Dinner Parties | Katie Harper", "A practical approach to hosting dinner parties: choosing core guests, mixing personalities, keeping menus simple, and making gatherings memorable."),
+    "packing-list": ("Permanent Packing List | Katie Harper", "A practical standing travel packing list, kept in a phone note since 2017, to check before leaving."),
+    "tried-too-hard": ("Times I Tried Too Hard | Katie Harper", "Personal stories about ambition, trying too hard to prove yourself, and the uncomfortable lessons that come with it."),
+    "adam-lawrence": ("Adam Lawrence: The Playbook Guy | Katie Harper", "An interview with Boom & Bucket founder Adam Lawrence about building playbooks, making operations repeatable, and scaling processes."),
+    "uber-employee-99": ("Scott Gorlick: Uber Employee #99 | Katie Harper", "An interview with Scott Gorlick about joining Uber as employee #99 and scaling city operations."),
+    "louisiana-unicorn": ("Patrick Comer: Louisiana's First Unicorn | Katie Harper", "An interview with Patrick Comer on building Lucid in New Orleans and reaching Louisiana's first unicorn exit."),
+}
+
+# Contextual links wrap the existing words without changing article text.
+INTERNAL_LINKS = {
+    "guide": [("my interview", "/adam-lawrence.html")],
+    "eoy": [("employees personified our values", "/appreciation.html"), ("add or subtract values", "/culture.html")],
+    "rebranding": [("Throws thoughtful parties", "/dinner-parties.html")],
+}
+
+def add_internal_links(html_content, slug):
+    """Link exact phrases only in text outside existing anchors."""
+    for phrase, url in INTERNAL_LINKS.get(slug, []):
+        parts = re.split(r'(<[^>]+>)', html_content)
+        anchor_depth = 0
+        candidates = []
+        for i, part in enumerate(parts):
+            if re.match(r'<a\b', part, re.I):
+                anchor_depth += 1
+            elif re.match(r'</a\s*>', part, re.I):
+                anchor_depth -= 1
+            elif not part.startswith('<') and anchor_depth == 0 and phrase in part:
+                candidates.extend([i] * part.count(phrase))
+        if len(candidates) == 1:
+            i = candidates[0]
+            parts[i] = parts[i].replace(phrase, f'<a href="{url}">{phrase}</a>', 1)
+            html_content = ''.join(parts)
+    return html_content
+
 def generate_post_html(item, markdown_content):
     """Generate HTML file for a blog post"""
     
     # Convert markdown to HTML
     html_content = markdown2.markdown(markdown_content, extras=['fenced-code-blocks', 'tables'])
     
+    html_content = add_internal_links(html_content, item['slug'])
+    seo_title, seo_description = SEO_METADATA.get(
+        item['slug'], (f"{item['title']} | Katie Harper", item['description'])
+    )
+    seo_title = escape(seo_title, quote=True)
+    seo_description = escape(seo_description, quote=True)
+    canonical_url = escape(f"https://thekatieharper.com/{item['slug']}.html", quote=True)
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{item['title']}</title>
-    <meta name="description" content="{item['description']}">
+    <title>{seo_title}</title>
+    <meta name="description" content="{seo_description}">
     <meta name="author" content="Katie Harper">
     
     <!-- Open Graph / Social Media -->
     <meta property="og:type" content="article">
-    <meta property="og:url" content="https://thekatieharper.com/{item['slug']}.html">
-    <meta property="og:title" content="{item['title']}">
-    <meta property="og:description" content="{item['description']}">
-    <meta property="og:image" content="https://thekatieharper.com/social-share.png">
+    <meta property="og:url" content="{canonical_url}">
+    <meta property="og:title" content="{seo_title}">
+    <meta property="og:description" content="{seo_description}">
+    <meta property="og:image" content="https://thekatieharper.com/social-share.jpg">
     
     <!-- Twitter -->
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:site" content="@thekatieharper">
     <meta name="twitter:creator" content="@thekatieharper">
-    <meta name="twitter:image" content="https://thekatieharper.com/social-share.png">
+    <meta name="twitter:title" content="{seo_title}">
+    <meta name="twitter:description" content="{seo_description}">
+    <meta name="twitter:image" content="https://thekatieharper.com/social-share.jpg">
     
+    <link rel="canonical" href="{canonical_url}">
     <link rel="icon" type="image/png" href="favicon.png">
     <link rel="stylesheet" href="style.css">
 <!-- Google tag (gtag.js) -->
@@ -238,7 +294,7 @@ def generate_post_html(item, markdown_content):
 </head>
 <body>
     <div class="container">
-        <p><a href="index.html">← Home</a></p>
+        <p><a href="/">← Home</a></p>
         
         {html_content}
     </div>
