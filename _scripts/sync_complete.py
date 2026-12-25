@@ -20,6 +20,7 @@ import json
 from datetime import datetime, timezone
 from html import escape, unescape
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
 # Site files live in the repo root, one level above this script.
@@ -36,6 +37,36 @@ HEADERS = {
     'Notion-Version': NOTION_VERSION
 }
 
+
+def fetch_notion_list(url, method="GET", options=None):
+    """Fetch an entire paginated Notion list or raise before publishing."""
+    results = []
+    cursor = None
+    seen = set()
+    while True:
+        payload = dict(options or {})
+        payload["page_size"] = 100
+        if cursor:
+            payload["start_cursor"] = cursor
+        if method == "POST":
+            response = requests.post(url, headers=HEADERS, json=payload, timeout=30)
+        else:
+            response = requests.get(url, headers=HEADERS, params=payload, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data.get("results"), list) or not isinstance(data.get("has_more"), bool):
+            raise ValueError("Notion returned an incomplete list response")
+        results.extend(data["results"])
+        if not data["has_more"]:
+            return results
+        cursor = data.get("next_cursor")
+        if not cursor or cursor in seen:
+            raise ValueError("Notion pagination cursor was missing or repeated")
+        seen.add(cursor)
+
+def property_text(entries):
+    return "".join(entry.get("plain_text", "") for entry in entries)
+
 def fetch_published_items():
     """Fetch all published items from Notion"""
     url = f'https://api.notion.com/v1/databases/{DATABASE_ID}/query'
@@ -49,42 +80,36 @@ def fetch_published_items():
         }
     }
     
-    response = requests.post(url, headers=HEADERS, json=data)
-    
-    if response.status_code != 200:
-        print(f"Error fetching items: {response.text}")
-        return []
-    
-    results = response.json()
-    
+    results = fetch_notion_list(url, method="POST", options=data)
     items = []
-    for page in results['results']:
+    for page in results:
         props = page['properties']
         
         # Extract properties with safe defaults
         title_array = props.get('Title', {}).get('title', [])
-        title = title_array[0].get('plain_text', '') if title_array else ''
+        title = property_text(title_array)
         
         desc_array = props.get('Description', {}).get('rich_text', [])
-        description = desc_array[0].get('plain_text', '') if desc_array else ''
+        description = property_text(desc_array)
         
         slug_array = props.get('Slug', {}).get('rich_text', [])
-        slug = slug_array[0].get('plain_text', '') if slug_array else ''
+        slug = property_text(slug_array)
         
         category = props.get('Category', {}).get('select', {}).get('name', 'Tactical')
         item_type = props.get('Type', {}).get('select', {}).get('name', 'Post')
         url = props.get('URL', {}).get('url', '')
         
-        if title:
-            items.append({
-                'id': page['id'],
-                'title': title,
-                'description': description,
-                'slug': slug,
-                'category': category,
-                'type': item_type,
-                'url': url
-            })
+        if not title.strip():
+            raise ValueError("Published Notion item is missing a title")
+        items.append({
+            'id': page['id'],
+            'title': title,
+            'description': description,
+            'slug': slug,
+            'category': category,
+            'type': item_type,
+            'url': url
+        })
     
     return items
 
@@ -92,17 +117,21 @@ def fetch_page_content(page_id):
     """Fetch the content blocks from a Notion page"""
     url = f'https://api.notion.com/v1/blocks/{page_id}/children'
     
-    response = requests.get(url, headers=HEADERS)
-    
-    if response.status_code != 200:
-        print(f"Error fetching content: {response.text}")
-        return ""
-    
-    blocks = response.json()
+    blocks = fetch_notion_list(url)
+    if not blocks:
+        raise ValueError(f"Notion page {page_id} has no content; refusing to publish")
+    supported = {"heading_1", "heading_2", "heading_3", "paragraph",
+                 "bulleted_list_item", "numbered_list_item", "quote", "divider"}
+    for block in blocks:
+        if block.get("type") not in supported or block.get("has_children"):
+            raise ValueError(
+                f"Notion page {page_id} contains an unsupported or nested block "
+                f"({block.get('type')}); refusing to publish incomplete content"
+            )
     content_parts = []
     prev_was_list = False
     
-    for block in blocks['results']:
+    for block in blocks:
         block_type = block['type']
         
         if block_type == 'heading_1':
@@ -199,7 +228,10 @@ def fetch_page_content(page_id):
             content_parts.append('\n---\n\n')
             prev_was_list = False
     
-    return ''.join(content_parts)
+    content = ''.join(content_parts)
+    if not content.strip():
+        raise ValueError(f"Notion page {page_id} has no renderable content")
+    return content
 
 # Search and social metadata for existing posts, independent of visible Notion copy.
 SEO_METADATA = {
@@ -371,7 +403,11 @@ def generate_post_html(item, markdown_content):
     <meta name="twitter:image" content="https://thekatieharper.com/social-share.jpg">
     
     <link rel="canonical" href="{canonical_url}">
-    <link rel="icon" type="image/png" href="favicon.png">
+    <link rel="icon" type="image/png" sizes="48x48" href="favicon.png">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,600;1,400&amp;family=JetBrains+Mono:wght@500;700&amp;display=swap">
     <link rel="stylesheet" href="style.css">
 <!-- Google tag (gtag.js) -->
 <script async src="https://www.googletagmanager.com/gtag/js?id=G-W72WT4MGZW"></script>
@@ -387,11 +423,11 @@ def generate_post_html(item, markdown_content):
     </script>
 </head>
 <body>
-    <div class="container">
+    <main class="container">
         <p><a href="/">← Home</a></p>
         
         {html_content}
-    </div>
+    </main>
 </body>
 </html>
 """
@@ -402,137 +438,138 @@ def add_utm_to_url(url):
     separator = '&' if '?' in url else '?'
     return f"{url}{separator}ref=katieharper"
 
+
+def validate_published_items(items):
+    """Block duplicate, reserved or noncanonical post destinations."""
+    seen = set()
+    for item in items:
+        category = item.get("category")
+        if category not in {"Tactical", "Personal", "Recommendations"}:
+            raise ValueError(f"Unknown writing category: {category}")
+        if not item.get("title", "").strip():
+            raise ValueError("Published writing item is missing a title")
+        if item.get("type") == "Post":
+            slug = item.get("slug", "")
+            if (not re.fullmatch(r'[A-Za-z0-9_-]+', slug) or
+                    slug.casefold() in {"index", "404"} or slug.casefold() in seen):
+                raise ValueError(f"Invalid, reserved or duplicate article slug: {slug}")
+            if category == "Recommendations":
+                raise ValueError(f"Article {slug} must use a writing category")
+            seen.add(slug.casefold())
+            target = Path(SITE_ROOT) / f"{slug}.html"
+            if target.is_file():
+                canonical = re.search(
+                    r'<link\s+rel="canonical"\s+href="([^"]+)"',
+                    target.read_text(encoding="utf-8")
+                )
+                if not canonical or unescape(canonical.group(1)) != f"https://thekatieharper.com/{slug}.html":
+                    raise ValueError(f"Refusing to overwrite noncanonical page: {target.name}")
+        else:
+            url = urlsplit(item.get("url") or "")
+            if url.scheme not in {"https", "http"} or not url.netloc:
+                raise ValueError(f"Missing or invalid external URL for {item['title']}")
+
+
 def generate_writing_section(items):
-    """Generate the Writing section HTML for homepage"""
-    
-    # Group items by category
-    tactical = [item for item in items if item['category'] == 'Tactical']
-    personal = [item for item in items if item['category'] == 'Personal']
-    recs = [item for item in items if item['category'] == 'Recommendations']
-    
-    html = '<h2>Writing</h2>\n\n'
-    
-    # Tactical startup advice
-    if tactical:
-        html += '<p>Tactical startup advice:</p>\n\n<p>'
-        links = []
-        for item in tactical:
-            if item['type'] == 'Post':
-                links.append(f'<a href="{item["slug"]}.html">{item["title"]}</a>')
-            else:
-                tracked_url = add_utm_to_url(item['url'])
-                links.append(f'<a href="{tracked_url}">{item["title"]}</a>')
-        html += ' · '.join(links)
-        html += '</p>\n\n'
-    
-    # Other life thoughts
-    if personal:
-        html += '<p>Other life thoughts:</p>\n\n<p>'
-        links = []
-        for item in personal:
-            if item['type'] == 'Post':
-                links.append(f'<a href="{item["slug"]}.html">{item["title"]}</a>')
-            else:
-                tracked_url = add_utm_to_url(item['url'])
-                links.append(f'<a href="{tracked_url}">{item["title"]}</a>')
-        html += ' · '.join(links)
-        html += '</p>\n\n'
-    
-    # Recommendations
-    if recs:
-        html += '<p>Recommendations:</p>\n\n<p>'
-        links = []
-        for item in recs:
-            tracked_url = add_utm_to_url(item['url'])
-            links.append(f'<a href="{tracked_url}">{item["title"]}</a>')
-        html += ' · '.join(links)
-        html += '</p>\n\n'
-    
+    """Retain the current homepage's headings and responsive link lists."""
+    sections = (("Tactical", "Tactical startup advice"),
+                ("Personal", "Other life thoughts"),
+                ("Recommendations", "Recommendations"))
+    output = ['        <h2>Writing</h2>', '']
+    for category, heading in sections:
+        group = [item for item in items if item["category"] == category]
+        if not group:
+            continue
+        output.extend([f'        <h3>{heading}</h3>', '        <ul class="cols">'])
+        for item in group:
+            url = (f'{item["slug"]}.html' if item["type"] == "Post"
+                   else add_utm_to_url(item["url"]))
+            output.append(f'            <li><a href="{escape(url, quote=True)}">{escape(item["title"])}</a></li>')
+        output.extend(['        </ul>', ''])
+    return '\n'.join(output) + '\n'
+
+
+def local_essay_links(section):
+    """Return root-level local writing targets, ignoring external recommendations."""
+    homepage = "https://thekatieharper.com/"
+    links = set()
+    for href in re.findall(r'<a\b[^>]*\bhref="([^"]+)"', section, re.I):
+        url = urlsplit(urljoin(homepage, unescape(href)))
+        if url.scheme == "https" and url.netloc == "thekatieharper.com" and re.fullmatch(r'/[A-Za-z0-9_-]+\.html', url.path):
+            links.add(url.path)
+    return links
+
+
+def prepare_homepage(writing_html):
+    """Replace only the marked Writing section; preserve all existing essay links."""
+    content = (Path(SITE_ROOT) / "index.html").read_text(encoding="utf-8")
+    start_marker, stop_marker = "<!-- writing:start -->", "<!-- writing:end -->"
+    if content.count(start_marker) != 1 or content.count(stop_marker) != 1:
+        raise ValueError("Missing or ambiguous writing section markers; refusing to overwrite homepage")
+    before, remainder = content.split(start_marker, 1)
+    if stop_marker not in remainder:
+        raise ValueError("Writing section markers are out of order")
+    previous, after = remainder.split(stop_marker, 1)
+    missing = local_essay_links(previous) - local_essay_links(writing_html)
+    if missing:
+        raise ValueError(f"Notion sync would remove existing essay links: {', '.join(sorted(missing))}")
+    return before + start_marker + '\n' + writing_html + '        <hr>\n' + stop_marker + after
+
+
+def prepare_post(item):
+    """Render and validate content before any site file is written."""
+    content = fetch_page_content(item["id"])
+    html = generate_post_html(item, content)
+    body = html.split('<body>', 1)[1].split('</body>', 1)[0]
+    # A title or Home link alone is not a publishable article.
+    body = re.sub(r'<p><a href="/">← Home</a></p>', '', body, count=1)
+    body = re.sub(r'<h1\b[^>]*>.*?</h1>', '', body, flags=re.I | re.S)
+    if not unescape(re.sub(r'<[^>]+>', '', body)).strip():
+        raise ValueError(f"Article {item['slug']} has no substantial body; refusing to publish")
     return html
 
-def update_homepage(writing_html):
-    """Update index.html with new Writing section"""
-    
-    index_path = os.path.join(SITE_ROOT, 'index.html')
-    try:
-        with open(index_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-    except FileNotFoundError:
-        print(f"⚠️  index.html not found in {SITE_ROOT}")
-        return False
-    
-    # Replace everything between <h2>Writing</h2> and the next <hr>
-    # The writing_html already includes <h2>Writing</h2> so we replace it entirely
-    pattern = r'<h2>Writing</h2>.*?<hr>'
-    replacement = f'{writing_html}<hr>'
-    
-    new_content = re.sub(pattern, replacement, content, flags=re.DOTALL)
-    
-    if new_content == content:
-        print("⚠️  Could not find Writing section in index.html")
-        return False
-    
-    with open(index_path, 'w', encoding='utf-8') as f:
-        f.write(new_content)
-    
-    return True
+
 
 def main():
-    """Main sync function"""
+    """Validate all fetched content and destinations before writing site files."""
     print("🔄 Syncing from Notion...\n")
-    
-    # Fetch all published items
-    print("📥 Fetching published items...")
     items = fetch_published_items()
-    
     if not items:
-        print("⚠️  No published items found")
-        return
-    
-    print(f"   Found {len(items)} items\n")
-    
-    # Generate HTML for posts (not links)
-    posts = [item for item in items if item['type'] == 'Post']
-    print(f"📝 Generating {len(posts)} post pages...")
-    
-    changed_paths = set()
-    generated_paths = []
+        raise ValueError("Notion returned no published items; refusing to modify the site")
+
+    validate_published_items(items)
+    posts = [item for item in items if item["type"] == "Post"]
+    staged = {}
     for item in posts:
-        print(f"   Processing: {item['title']}")
-        
-        # Fetch page content
-        content = fetch_page_content(item['id'])
-        
-        # Generate HTML
-        html = generate_post_html(item, content)
-        
-        # Write to the site root, not next to this script
-        filename = os.path.join(SITE_ROOT, f"{item['slug']}.html")
-        page = Path(filename)
+        print(f"   Preparing: {item['title']}")
+        staged[f"{item['slug']}.html"] = prepare_post(item)
+
+    generated_paths = list(staged)
+    staged["index.html"] = prepare_homepage(generate_writing_section(items))
+
+    # Preflight the existing sitemap before any publication files are changed.
+    sitemap = Path(SITE_ROOT) / "sitemap.xml"
+    if sitemap.exists():
+        root = ET.parse(sitemap).getroot()
+        if root.tag != "{http://www.sitemaps.org/schemas/sitemap/0.9}urlset":
+            raise ValueError("Expected an XML sitemap urlset")
+
+    changed_paths = set()
+    for filename, html in staged.items():
+        page = Path(SITE_ROOT) / filename
         if not page.is_file() or page.read_text(encoding="utf-8") != html:
             page.write_text(html, encoding="utf-8")
-            changed_paths.add(page.name)
-        generated_paths.append(page.name)
-
-        print(f"     ✓ Generated {os.path.basename(filename)}")
-    
-    # Update homepage Writing section
-    print(f"\n🏠 Updating homepage Writing section...")
-    writing_html = generate_writing_section(items)
-    
-    if update_homepage(writing_html):
-        changed_paths.add("index.html")
-        print("   ✓ Updated index.html")
-    else:
-        print("   ✗ Failed to update index.html")
-    
+            changed_paths.add(filename)
+            print(f"   ✓ Updated {filename}")
     if refresh_sitemap(generated_paths, changed_paths):
         print("   ✓ Updated sitemap.xml")
-    print(f"\n✅ Sync complete!")
-    print(f"\nNext steps (from the repository root):")
-    print(f"  git add *.html sitemap.xml")
-    print(f"  git commit -m \"Update writing from Notion\"")
-    print(f"  git push")
+    print("\n✅ Sync complete!")
+    print("\nNext steps (from the repository root):")
+    print("  git diff --stat")
+    print("  git diff")
+    print("  git add *.html sitemap.xml")
+    print('  git commit -m "Update writing from Notion"')
+    print("  git push")
 
 if __name__ == '__main__':
     main()
