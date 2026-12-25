@@ -530,7 +530,7 @@ def main():
         print("   ✓ Updated sitemap.xml")
     print(f"\n✅ Sync complete!")
     print(f"\nNext steps (from the repository root):")
-    print(f"  git add *.html")
+    print(f"  git add *.html sitemap.xml")
     print(f"  git commit -m \"Update writing from Notion\"")
     print(f"  git push")
 
