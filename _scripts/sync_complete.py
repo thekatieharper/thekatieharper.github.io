@@ -16,7 +16,11 @@ import os
 import requests
 import markdown2
 import re
-from html import escape
+import json
+from datetime import datetime, timezone
+from html import escape, unescape
+from pathlib import Path
+import xml.etree.ElementTree as ET
 
 # Site files live in the repo root, one level above this script.
 SITE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -241,6 +245,91 @@ def add_internal_links(html_content, slug):
             html_content = ''.join(parts)
     return html_content
 
+
+def article_json_ld(item, html_content, description, canonical_url):
+    """Describe the visible article and its author, without inventing dates."""
+    homepage = "https://thekatieharper.com/"
+    heading = re.search(r'<h1\b[^>]*>(.*?)</h1>', html_content, re.I | re.S)
+    headline = unescape(re.sub(r'<[^>]+>', '', heading.group(1))).strip() if heading else item['title']
+    data = {
+        "@context": "https://schema.org",
+        "@type": "BlogPosting",
+        "@id": canonical_url + "#article",
+        "url": canonical_url,
+        "headline": headline,
+        "description": description,
+        "author": {
+            "@type": "Person",
+            "@id": homepage + "#katie-harper",
+            "name": "Katie Harper",
+            "url": homepage,
+        },
+        "mainEntityOfPage": {"@type": "WebPage", "@id": canonical_url},
+        "isPartOf": {"@id": homepage + "#website"},
+        "inLanguage": "en",
+    }
+    sections = {"Tactical": "Tactical startup advice", "Personal": "Other life thoughts"}
+    if item.get('category') in sections:
+        data["articleSection"] = sections[item['category']]
+    # Escape '<' so arbitrary article headings cannot close the script element.
+    return json.dumps(data, ensure_ascii=False, indent=2).replace("<", "\\u003c")
+
+
+def refresh_sitemap(generated_paths, changed_paths):
+    """Keep existing URLs and add only successfully generated canonical posts."""
+    namespace = "http://www.sitemaps.org/schemas/sitemap/0.9"
+    tag = lambda name: f"{{{namespace}}}{name}"
+    ET.register_namespace("", namespace)
+    sitemap_path = Path(SITE_ROOT) / "sitemap.xml"
+    # If a sitemap already exists, do not overwrite it when parsing fails.
+    if sitemap_path.exists():
+        tree = ET.parse(sitemap_path)
+        root = tree.getroot()
+        if root.tag != tag("urlset"):
+            raise ValueError("Expected an XML sitemap urlset")
+    else:
+        root = ET.Element(tag("urlset"))
+        tree = ET.ElementTree(root)
+
+    existing = {element.findtext(tag("loc")): element for element in root.findall(tag("url"))}
+    today = datetime.now(timezone.utc).date().isoformat()
+    updated = False
+    for filename in ["index.html", *generated_paths]:
+        if filename != "index.html" and not re.fullmatch(r'[A-Za-z0-9_-]+\.html', filename):
+            continue
+        page = Path(SITE_ROOT) / filename
+        url = "https://thekatieharper.com/" + ("" if filename == "index.html" else filename)
+        if not page.is_file():
+            continue
+        source = page.read_text(encoding="utf-8")
+        canonical = re.search(r'<link\s+rel="canonical"\s+href="([^"]+)"', source)
+        if not canonical or unescape(canonical.group(1)) != url:
+            continue
+        # Redirect and noindex pages must not be introduced into the sitemap.
+        if re.search(r'<meta\s+name="robots"\s+content="[^"]*\bnoindex\b', source, re.I):
+            continue
+        entry = existing.get(url)
+        if entry is None:
+            entry = ET.SubElement(root, tag("url"))
+            ET.SubElement(entry, tag("loc")).text = url
+            existing[url] = entry
+            updated = True
+            is_new = True
+        else:
+            is_new = False
+        if is_new or filename in changed_paths:
+            lastmod = entry.find(tag("lastmod"))
+            if lastmod is None:
+                lastmod = ET.SubElement(entry, tag("lastmod"))
+            if lastmod.text != today:
+                lastmod.text = today
+                updated = True
+    if updated:
+        ET.indent(tree, space="  ")
+        tree.write(sitemap_path, encoding="UTF-8", xml_declaration=True)
+    return updated
+
+
 def generate_post_html(item, markdown_content):
     """Generate HTML file for a blog post"""
     
@@ -251,9 +340,11 @@ def generate_post_html(item, markdown_content):
     seo_title, seo_description = SEO_METADATA.get(
         item['slug'], (f"{item['title']} | Katie Harper", item['description'])
     )
+    article_url = f"https://thekatieharper.com/{item['slug']}.html"
+    structured_data = article_json_ld(item, html_content, seo_description, article_url)
     seo_title = escape(seo_title, quote=True)
     seo_description = escape(seo_description, quote=True)
-    canonical_url = escape(f"https://thekatieharper.com/{item['slug']}.html", quote=True)
+    canonical_url = escape(article_url, quote=True)
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -291,6 +382,9 @@ def generate_post_html(item, markdown_content):
 
   gtag('config', 'G-W72WT4MGZW');
 </script>
+    <script type="application/ld+json">
+    {structured_data}
+    </script>
 </head>
 <body>
     <div class="container">
@@ -401,6 +495,8 @@ def main():
     posts = [item for item in items if item['type'] == 'Post']
     print(f"📝 Generating {len(posts)} post pages...")
     
+    changed_paths = set()
+    generated_paths = []
     for item in posts:
         print(f"   Processing: {item['title']}")
         
@@ -412,9 +508,12 @@ def main():
         
         # Write to the site root, not next to this script
         filename = os.path.join(SITE_ROOT, f"{item['slug']}.html")
-        with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
-        
+        page = Path(filename)
+        if not page.is_file() or page.read_text(encoding="utf-8") != html:
+            page.write_text(html, encoding="utf-8")
+            changed_paths.add(page.name)
+        generated_paths.append(page.name)
+
         print(f"     ✓ Generated {os.path.basename(filename)}")
     
     # Update homepage Writing section
@@ -422,10 +521,13 @@ def main():
     writing_html = generate_writing_section(items)
     
     if update_homepage(writing_html):
+        changed_paths.add("index.html")
         print("   ✓ Updated index.html")
     else:
         print("   ✗ Failed to update index.html")
     
+    if refresh_sitemap(generated_paths, changed_paths):
+        print("   ✓ Updated sitemap.xml")
     print(f"\n✅ Sync complete!")
     print(f"\nNext steps (from the repository root):")
     print(f"  git add *.html")
